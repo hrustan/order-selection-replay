@@ -1,0 +1,122 @@
+# Sharded numerical replay of the Peng-Tang order-selection certificate
+# (arXiv:2610.34892, Theorem 6.1). The authors' package is checked out at a pinned
+# commit at run time; nothing from it is stored in this repository.
+name: certificate-replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Matrix jobs (1-256). GitHub Free runs 20 at a time, Pro 40."
+        type: number
+        default: 40
+      subset:
+        description: "all | tight:N | kind:boundary|atlas|global | method:<engine>"
+        type: string
+        default: all
+      runner:
+        description: "Runner image"
+        type: choice
+        options: [ubuntu-24.04, ubuntu-24.04-arm]
+        default: ubuntu-24.04
+      workers:
+        description: "Worker processes per job (0 = all vCPUs)"
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: certificate-replay
+  cancel-in-progress: false
+
+env:
+  PKG_REPO: ahqspxy/order-selection-certificate
+  PKG_SHA: 5cc550c28b39854a73b7d7786d28aa25ea97ad21
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: >-
+          python3 -c 'import json, os; n = int(os.environ["SHARDS"]); assert 1 <= n <= 256, n;
+          print("shards=" + json.dumps(list(range(n))))' >> "$GITHUB_OUTPUT"
+
+  shard:
+    needs: plan
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PKG_REPO }}
+          ref: ${{ env.PKG_SHA }}
+          path: pkg
+          persist-credentials: false
+      - name: Evaluate shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+          SUBSET: ${{ inputs.subset }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          test "$(git -C pkg rev-parse HEAD)" = "$PKG_SHA"
+          python3 -B harness/shard.py --package pkg --shard "$SHARD" --of "$SHARDS" \
+            --subset "$SUBSET" --workers "$WORKERS" --out "out/shard-$SHARD" --commit "$PKG_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/shard-${{ matrix.shard }}/
+          retention-days: 14
+          if-no-files-found: warn
+
+  merge:
+    needs: shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PKG_REPO }}
+          ref: ${{ env.PKG_SHA }}
+          path: pkg
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: shard-*
+          path: shards
+      - name: Merge and run the final checks
+        env:
+          SHARDS: ${{ inputs.shards }}
+          SUBSET: ${{ inputs.subset }}
+        run: |
+          test "$(git -C pkg rev-parse HEAD)" = "$PKG_SHA"
+          python3 -B harness/merge.py --package pkg --shards-dir shards --of "$SHARDS" \
+            --subset "$SUBSET" --out merged --commit "$PKG_SHA"
+      - name: Job summary
+        if: always()
+        run: if [ -f merged/summary.md ]; then cat merged/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: merged
+          path: merged/
+          retention-days: 30
+          if-no-files-found: warn
